@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,9 @@ def build_campaign_agent(
         missing_tools: list[str] = []
         if "run_allocator_tool" not in tools_called:
             missing_tools.append("run_allocator_tool")
+        math_reason = _requires_cohort_or_test_math(ctx.deps.bundle)
+        if math_reason and "run_cohort_and_test_math_tool" not in tools_called:
+            missing_tools.append(f"run_cohort_and_test_math_tool ({math_reason})")
         if "simulate_allocation_and_test" not in tools_called:
             missing_tools.append("simulate_allocation_and_test")
         if missing_tools:
@@ -83,6 +87,15 @@ def build_campaign_agent(
                 "Trajectory invariant failed: you MUST call "
                 + " and ".join(missing_tools)
                 + " before returning final output (never compute allocations or math in prose)."
+            )
+
+        opt_warnings = _get_unresolved_opt_warnings(ctx.deps.tool_trace)
+        if opt_warnings:
+            raise ModelRetry(
+                "Opt-Verifier detected omitted constraint clauses in `simulate_allocation_and_test`:\n- "
+                + "\n- ".join(opt_warnings)
+                + "\nPass the required constraints via `constraints_json` to `run_allocator_tool`, update the plan, "
+                "and re-run `simulate_allocation_and_test` until warnings are cleared."
             )
 
         errors = verify_plan_tier1(output, ctx.deps.bundle, ctx.deps.constraints)
@@ -169,15 +182,46 @@ def _prepare_creative_summaries(
     return summaries
 
 
-def _has_unresolved_opt_warnings(tool_trace: list[dict[str, Any]]) -> bool:
+_STRESS_MATH_RE = re.compile(
+    r"\b(?:worst[- ]case|most additional|largest number of .* tolerate|tolerate under the limit|"
+    r"failed review with|if one (?:of the|more|additional)|second substitution|"
+    r"would still (?:meet|pass|clear)|unresolved (?:checkout|checkouts|cohort|orders?|events?))\b",
+    re.I,
+)
+_TEST_FEASIBILITY_RE = re.compile(
+    r"\b(?:approved slot quotes|largest feasible slot|can buy the .* test|settle by|"
+    r"by the .* readout|afford with the current balance|shortfall against|"
+    r"signed test inventory|setup and settlement|test feasibility|"
+    r"fixed reservations yields the larger|book at most one complete block at its signed amount)\b",
+    re.I,
+)
+
+
+def _requires_cohort_or_test_math(bundle: dict[str, Any]) -> str | None:
+    """Return a concise reason if the request requires cohort stress math or A/B test feasibility math."""
+    q = str(bundle.get("request", {}).get("question") or "")
+    if _STRESS_MATH_RE.search(q):
+        return "cohort stress/tolerance math requested in question"
+    if _TEST_FEASIBILITY_RE.search(q):
+        return "A/B test feasibility, slot comparison, or settlement-timing math requested in question"
+    return None
+
+
+def _get_unresolved_opt_warnings(tool_trace: list[dict[str, Any]]) -> list[str]:
     last_sim = next(
         (t for t in reversed(tool_trace) if t.get("tool") == "simulate_allocation_and_test"),
         None,
     )
     if not last_sim:
-        return False
+        return []
     res = last_sim.get("result")
-    return bool(isinstance(res, dict) and res.get("warnings"))
+    if isinstance(res, dict) and res.get("warnings"):
+        return [str(w) for w in res["warnings"]]
+    return []
+
+
+def _has_unresolved_opt_warnings(tool_trace: list[dict[str, Any]]) -> bool:
+    return bool(_get_unresolved_opt_warnings(tool_trace))
 
 
 def solve_case(

@@ -37,17 +37,32 @@ FORBIDDEN_TOP_OR_SUB_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
     ".git",
+    ".vscode",
+    ".idea",
+    "build",
+    "dist",
     "resources",
     "dataset",
     "checkpoints",
 }
 FORBIDDEN_FILE_NAMES = {".env"}
-FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".db", ".mp4", ".jpg", ".jpeg", ".png"}
+FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".db", ".mp4", ".jpg", ".jpeg", ".png", ".zip"}
+JSON_CSV_COLUMNS = (
+    "allocations_json",
+    "decision_metrics_json",
+    "creative_recommendations_json",
+    "comparisons_json",
+    "evidence_refs_json",
+)
+
+
+def _is_forbidden_dir_name(name: str) -> bool:
+    return name in FORBIDDEN_TOP_OR_SUB_DIRS or name.endswith(".egg-info")
 
 
 def _should_exclude_from_code_zip(rel_path: Path) -> bool:
     parts = rel_path.parts
-    if any(p in FORBIDDEN_TOP_OR_SUB_DIRS for p in parts):
+    if any(_is_forbidden_dir_name(p) for p in parts):
         return True
     name = rel_path.name
     if name in FORBIDDEN_FILE_NAMES or name.startswith(".env.") and name != ".env.example":
@@ -64,7 +79,7 @@ def _copy_tree_filtered(src_dir: Path, dst_dir: Path, *, exclude_dirs: set[str] 
         dirs[:] = [
             d
             for d in dirs
-            if d not in FORBIDDEN_TOP_OR_SUB_DIRS and d not in excl
+            if not _is_forbidden_dir_name(d) and d not in excl
         ]
         for fname in files:
             rel_file = rel_root / fname
@@ -88,7 +103,11 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> list[str]:
     return members
 
 
-def _verify_code_zip_contents(zip_path: Path) -> list[str]:
+def _verify_code_zip_contents(
+    zip_path: Path,
+    *,
+    expected_trace_members: list[str] | None = None,
+) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -111,14 +130,21 @@ def _verify_code_zip_contents(zip_path: Path) -> list[str]:
             if not (tmp_dir / req).is_file():
                 raise AssertionError(f"Missing required entry '{req}' inside {zip_path}")
 
+        if expected_trace_members is not None:
+            missing_traces = [m for m in expected_trace_members if not (tmp_dir / m).is_file()]
+            if missing_traces:
+                raise AssertionError(
+                    f"Missing {len(missing_traces)} expected trace files inside {zip_path}: {missing_traces[:5]}"
+                )
+
         # Forbidden entries check
         for m in members:
             p = Path(m)
-            if any(part in FORBIDDEN_TOP_OR_SUB_DIRS for part in p.parts):
+            if any(_is_forbidden_dir_name(part) for part in p.parts):
                 raise AssertionError(f"Forbidden directory inside {zip_path}: {m}")
             if p.name == ".env" or (p.name.startswith(".env.") and p.name != ".env.example"):
                 raise AssertionError(f"Forbidden .env secret inside {zip_path}: {m}")
-            if p.suffix.lower() in {".pyc", ".pyo", ".sqlite"}:
+            if p.suffix.lower() in FORBIDDEN_SUFFIXES:
                 raise AssertionError(f"Forbidden file extension inside {zip_path}: {m}")
 
         return members
@@ -136,8 +162,8 @@ def _verify_output_csv(
         raise FileNotFoundError(f"Output CSV not found: {csv_path}")
 
     raw_bytes = csv_path.read_bytes()
-    if b"\r\n" in raw_bytes:
-        raise AssertionError(f"{csv_path} contains CRLF line endings; UTF-8 LF required.")
+    if b"\r" in raw_bytes:
+        raise AssertionError(f"{csv_path} contains CR (\\r/CRLF) bytes; UTF-8 LF-only required.")
 
     req_file = "sample_marketing_requests.csv" if mode == "sample" else "marketing_requests.csv"
     with (dataset_dir / req_file).open("r", encoding="utf-8", newline="") as f:
@@ -156,11 +182,18 @@ def _verify_output_csv(
     if len(set(seen_ids)) != len(expected_ids) or set(seen_ids) != set(expected_ids):
         raise AssertionError(f"case_id coverage mismatch for mode={mode}")
 
-    # Validate every row through Pydantic + ensure no NaN strings
+    # Validate every row through Pydantic, zero NaNs, and single-line compact JSON cells
     for r in rows:
         for col, val in r.items():
             if val is None or val.strip().lower() == "nan":
                 raise AssertionError(f"NaN/None cell in {r['case_id']} col={col}")
+        for jcol in JSON_CSV_COLUMNS:
+            cell = r[jcol]
+            if "\n" in cell or "\r" in cell:
+                raise AssertionError(f"Multiline JSON cell in {r['case_id']} col={jcol}")
+            compact = json.dumps(json.loads(cell), separators=(",", ":"), ensure_ascii=False)
+            if cell != compact:
+                raise AssertionError(f"Non-compact JSON cell in {r['case_id']} col={jcol}")
         CampaignPlanRow.from_csv_dict(r)
 
     # Run Tier 1 evaluator check
@@ -179,7 +212,7 @@ def _verify_output_csv(
             f"Tier 1 check failed: {eval_summary['tier1_passed']}/{len(expected_ids)} passed "
             f"(clusters={eval_summary['failure_clusters']})"
         )
-    return {"rows_verified": len(rows), "tier1_passed": eval_summary["tier1_passed"]}
+    return {"rows_verified": len(rows), "tier1_passed": eval_summary["tier1_passed"], "expected_case_ids": expected_ids}
 
 
 def _verify_reports(eval_md: Path, usage_md: Path, *, expected_verdicts: int) -> None:
@@ -206,6 +239,7 @@ def _build_chat_transcript_zip(
     agent_trace_dir: Path | None,
     agent_trace_zip: Path | None,
     dest_zip: Path,
+    allow_no_coding_assistant: bool = False,
 ) -> dict[str, Any]:
     if not log_path.is_file():
         raise FileNotFoundError(f"Development transcript log.txt not found: {log_path}")
@@ -215,25 +249,34 @@ def _build_chat_transcript_zip(
         tmp_dir = Path(tmp)
         staged_inner = tmp_dir / "agent-trace.zip"
 
-        if agent_trace_dir is not None and agent_trace_dir.is_dir():
+        dir_files = (
+            [p for p in sorted(agent_trace_dir.rglob("*")) if p.is_file()]
+            if (agent_trace_dir is not None and agent_trace_dir.is_dir())
+            else []
+        )
+        if dir_files:
             # Build agent-trace.zip preserving agent-trace/<tool>/...
             with zipfile.ZipFile(staged_inner, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for p in sorted(agent_trace_dir.rglob("*")):
-                    if p.is_file():
-                        arc = (Path("agent-trace") / p.relative_to(agent_trace_dir)).as_posix()
-                        zf.write(p, arcname=arc)
+                for p in dir_files:
+                    arc = (Path("agent-trace") / p.relative_to(agent_trace_dir)).as_posix()
+                    zf.write(p, arcname=arc)
         elif inner_zip_path.is_file():
             shutil.copy2(inner_zip_path, staged_inner)
-        else:
-            # Create empty placeholder agent-trace.zip with note if coding session not yet exported
+        elif allow_no_coding_assistant:
             empty_dir = tmp_dir / "agent-trace"
             empty_dir.mkdir(parents=True, exist_ok=True)
             (empty_dir / "README.txt").write_text(
-                "Export finished coding-agent sessions per agent_trace_instructions.md after closing session.\n",
+                "No coding-assistant session used (--no-coding-assistant explicitly supplied).\n",
                 encoding="utf-8",
             )
             with zipfile.ZipFile(staged_inner, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.write(empty_dir / "README.txt", arcname="agent-trace/README.txt")
+        else:
+            raise FileNotFoundError(
+                "No coding-assistant session trace archive supplied. Pass --agent-trace-dir, "
+                "--agent-trace-zip, or place a real agent-trace.zip at repo root "
+                "(or pass --no-coding-assistant explicitly if no coding assistant was used)."
+            )
 
         if dest_zip.exists():
             dest_zip.unlink()
@@ -253,7 +296,14 @@ def _build_chat_transcript_zip(
         with zipfile.ZipFile(verify_dir / "agent-trace.zip", "r") as zf_inner:
             if zf_inner.testzip() is not None:
                 raise AssertionError("Corrupt entry in inner agent-trace.zip")
-            inner_members = zf_inner.namelist()
+            inner_members = [m for m in zf_inner.namelist() if not m.endswith("/")]
+            if not inner_members:
+                raise AssertionError("Inner agent-trace.zip is empty.")
+            if not allow_no_coding_assistant and inner_members == ["agent-trace/README.txt"]:
+                raise AssertionError(
+                    "Inner agent-trace.zip only contains placeholder agent-trace/README.txt; "
+                    "supply real exported session traces or pass --no-coding-assistant."
+                )
 
     return {"chat_transcript_zip": str(dest_zip), "root_members": ["agent-trace.zip", "log.txt"], "inner_members": inner_members}
 
@@ -272,6 +322,7 @@ def package_submission(
     log_path: Path | None = None,
     agent_trace_dir: Path | None = None,
     agent_trace_zip: Path | None = None,
+    allow_no_coding_assistant: bool = False,
     out_code_zip: Path | None = None,
     out_chat_zip: Path | None = None,
 ) -> dict[str, Any]:
@@ -295,6 +346,7 @@ def package_submission(
         traces_dir=t_dir,
         run_name=rname,
     )
+    expected_ids: list[str] = csv_stats.pop("expected_case_ids")
 
     # 2. Sync evaluation.md and usage_report.md into code/evaluation/ if source differs
     code_eval_dir.mkdir(parents=True, exist_ok=True)
@@ -305,10 +357,20 @@ def package_submission(
     if src_usage_md.is_file() and src_usage_md.resolve() != dst_usage_md.resolve():
         shutil.copy2(src_usage_md, dst_usage_md)
 
-    expected_count = 37 if mode == "sample" else 500
-    _verify_reports(dst_eval_md, dst_usage_md, expected_verdicts=expected_count)
+    _verify_reports(dst_eval_md, dst_usage_md, expected_verdicts=len(expected_ids))
 
-    # 3. Stage clean code/ + pyproject.toml + .env.example + scored traces -> code.zip
+    # 3. Verify all expected per-case traces exist before staging code.zip
+    run_traces_src = t_dir / rname
+    if not run_traces_src.is_dir():
+        raise FileNotFoundError(f"Required agent trace directory not found: {run_traces_src}")
+    missing_traces = [cid for cid in expected_ids if not (run_traces_src / f"{cid}.json").is_file()]
+    if missing_traces:
+        raise AssertionError(
+            f"Missing {len(missing_traces)}/{len(expected_ids)} required trace files in {run_traces_src}: "
+            f"{missing_traces[:5]}"
+        )
+
+    # 4. Stage clean code/ + pyproject.toml + .env.example + agent traces -> code.zip
     code_zip_path = out_code_zip or (root / "code.zip")
     with tempfile.TemporaryDirectory() as stage_tmp:
         stage_dir = Path(stage_tmp) / "code_stage"
@@ -322,20 +384,19 @@ def package_submission(
             if src_m.is_file() and not (stage_dir / manifest_name).exists():
                 shutil.copy2(src_m, stage_dir / manifest_name)
 
-        # Stage scored agent traces into traces/ inside code.zip
-        run_traces_src = t_dir / rname
-        if run_traces_src.is_dir():
-            dst_traces = stage_dir / "traces" / rname
-            dst_traces.mkdir(parents=True, exist_ok=True)
-            for tf in sorted(run_traces_src.glob("*")):
-                if tf.is_file():
-                    shutil.copy2(tf, dst_traces / tf.name)
+        # Stage agent traces into traces/<run_name>/ inside code.zip
+        dst_traces = stage_dir / "traces" / rname
+        dst_traces.mkdir(parents=True, exist_ok=True)
+        for tf in sorted(run_traces_src.glob("*")):
+            if tf.is_file() and not _should_exclude_from_code_zip(Path("traces") / rname / tf.name):
+                shutil.copy2(tf, dst_traces / tf.name)
 
         _zip_directory(stage_dir, code_zip_path)
 
-    code_members = _verify_code_zip_contents(code_zip_path)
+    expected_trace_members = [f"traces/{rname}/{cid}.json" for cid in expected_ids]
+    code_members = _verify_code_zip_contents(code_zip_path, expected_trace_members=expected_trace_members)
 
-    # 4. Build and verify chat_transcript.zip
+    # 5. Build and verify chat_transcript.zip
     chat_zip_path = out_chat_zip or (root / "chat_transcript.zip")
     chat_info = _build_chat_transcript_zip(
         repo_root=root,
@@ -343,6 +404,7 @@ def package_submission(
         agent_trace_dir=agent_trace_dir or (root / "agent-trace" if (root / "agent-trace").is_dir() else None),
         agent_trace_zip=agent_trace_zip,
         dest_zip=chat_zip_path,
+        allow_no_coding_assistant=allow_no_coding_assistant,
     )
 
     return {
@@ -365,6 +427,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--traces-dir", type=Path, default=TRACES_DIR)
     parser.add_argument("--agent-trace-dir", type=Path, default=None)
     parser.add_argument("--agent-trace-zip", type=Path, default=None)
+    parser.add_argument(
+        "--no-coding-assistant",
+        action="store_true",
+        help="Explicitly allow packaging without exported coding-assistant session traces.",
+    )
     args = parser.parse_args(argv)
 
     summary = package_submission(
@@ -376,6 +443,7 @@ def main(argv: list[str] | None = None) -> None:
         traces_dir=args.traces_dir,
         agent_trace_dir=args.agent_trace_dir,
         agent_trace_zip=args.agent_trace_zip,
+        allow_no_coding_assistant=args.no_coding_assistant,
     )
     print(json.dumps(summary, indent=2))
 

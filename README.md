@@ -135,3 +135,20 @@ Compress-Archive -Path .\code\* -DestinationPath .\code.zip
 3. Review the files, then ask **“Upload my prepared files and ask me before final submission.”** Check the file list and any warnings before confirming. After final submission, complete the AI interview before its deadline.
 
 You can also upload directly on the challenge page. See [Step 3 · Submit your work](https://help.hackerrank.com/articles/3728112689-hackerrank-orchestrate?lang=en#step-3-submit-your-work) for both options.
+
+---
+
+## Solution Overview & Verified Metrics
+
+See [`code/README.md`](./code/README.md) for setup, reproduction commands, and architecture details.
+
+- **Offline Test Suite (`pytest -v -m "not live_api"`):** `41 passed, 1 deselected`
+- **37-Sample Calibration (`code/evaluation/model_comparison.md`):**
+  - `37 / 37 (100.0%)` Tier 1 pass, `37 / 37 (100.0%, $0.00 Mean L1)` Exact Allocation Match vs. `dataset/sample_output.csv`, and `35 / 37 (94.6%)` Tier 2 pass (up `+43.2 pp` from `51.4%` baseline, with `-63.6%` equivalent agent cost on `gemini-3.1-flash-lite` vs. `gemini-3.5-flash-lite`).
+- **500-Case Pre-Flight Shift Audit (`evaluation/shift_audit_500.md`):**
+  - Verified 0 bundle/prompt exceptions across all 500 scored requests (`<= 20,999` chars) and hardened against unseen shifts (`16` `net_value` cases missing CSV `outcome_value_usd`, `64` `min_confirmed_outcomes` cases, `23` unseen secondary metrics, `3` unseen platforms, and `139` unseen `ad_limits.reason` strings).
+- **500-Case Scored Run (`code/evaluation/evaluation.md`):**
+  - **Tier 1 Deterministic Pass:** **500 / 500 (100.0%)** (`math_drift=0`, `budget_mismatch=0`, `ab_confounding_miss=0`)
+  - **Tier 2 Judge Pass:** **490 / 500 (98.0%)** (improved from `471 / 500 = 94.2%` after blocking Opt-Verifier checks, required cohort/test math, and strict `PrimaryMetric` null invariants in a surgical 29-case re-run)
+- **Consolidated Usage (`code/evaluation/usage_report.md`):**
+  - Phase 2 indexed `221 / 221` ads (`8` deterministic `text_only`, `114` deduplicated VLM signatures across `88` media files); persisted Phase 3 + Phase 4 totals are `2,332` model calls, `21,599,651` total tokens (`$1.918984` list-rate equivalent).

@@ -100,6 +100,15 @@ class PrimaryMetric(BaseModel):
     def _round_primary_val(cls, v: float | int | None) -> float | int | None:
         return round_metric_value(v)
 
+    @model_validator(mode="after")
+    def _check_status_and_value(self) -> "PrimaryMetric":
+        if self.status in (MetricStatus.pending, MetricStatus.unavailable):
+            if self.value is not None:
+                raise ValueError(
+                    f"PrimaryMetric with status={self.status.value} must have value=None, got {self.value}"
+                )
+        return self
+
 
 class SecondaryMetric(BaseModel):
     model_config = ConfigDict(extra="ignore")

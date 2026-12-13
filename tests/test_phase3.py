@@ -280,19 +280,28 @@ def test_trajectory_invariant_and_math_drift_rejected_by_output_validator(tmp_pa
     def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         step["i"] += 1
         if step["i"] == 1:
-            # Attempt 1: skip all tools -> must fail trajectory invariant
+            # Attempt 1: skip all tools -> must fail trajectory invariant (including required stress math on case_25)
             return _output_text(valid_25)
         if step["i"] == 2:
             retry_msgs.append(str(messages[-1]))
             return ModelResponse(parts=[ToolCallPart("run_allocator_tool", {})])
         if step["i"] == 3:
             return ModelResponse(
-                parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(valid_25)})]
+                parts=[
+                    ToolCallPart(
+                        "run_cohort_and_test_math_tool",
+                        {"operation": "stress_test", "numerator": 1, "denominator": 100, "delta_numerator": 1, "operator": "<=", "limit_pct": 5.0},
+                    )
+                ]
             )
         if step["i"] == 4:
+            return ModelResponse(
+                parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(valid_25)})]
+            )
+        if step["i"] == 5:
             # Attempt 2: tools called, but emit corrupted spend_usd -> must trigger math drift retry
             return _output_text(corrupted_25)
-        if step["i"] == 5:
+        if step["i"] == 6:
             retry_msgs.append(str(messages[-1]))
             return _output_text(valid_25)
         return _output_text(valid_25)
@@ -459,6 +468,15 @@ def test_leave_one_out_exemplar_and_selective_escalation(tmp_path: Path) -> None
         if esc_step["i"] == 1:
             return ModelResponse(parts=[ToolCallPart("run_allocator_tool", {})])
         if esc_step["i"] == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "run_cohort_and_test_math_tool",
+                        {"operation": "max_tolerable", "denominator": 100, "operator": "<=", "limit_pct": 5.0},
+                    )
+                ]
+            )
+        if esc_step["i"] == 3:
             return ModelResponse(
                 parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(valid_03)})]
             )
@@ -689,3 +707,115 @@ def test_verify_plan_tier1_net_value_empty_csv_without_constraints(tmp_path: Pat
     bad_plan.decision_metrics_json[0].spend_usd = 9999.0
     errs = verify_plan_tier1(bad_plan, b36, constraints=None)
     assert any("spend_usd" in e for e in errs)
+
+
+def test_opt_verifier_blocking_stress_math_and_primary_metric_invariant(tmp_path: Path) -> None:
+    import pytest
+    from pydantic import ValidationError
+    from schemas.contracts import MetricStatus, PrimaryMetric
+
+    # 1. PrimaryMetric invariant: pending / unavailable must have value=None, confirmed 0 stays numeric
+    with pytest.raises(ValidationError, match="must have value=None"):
+        PrimaryMetric(name="cpa", value=12.5, unit="USD", status=MetricStatus.pending)
+    with pytest.raises(ValidationError, match="must have value=None"):
+        PrimaryMetric(name="net_value", value=0, unit="USD", status=MetricStatus.unavailable)
+    ok_zero = PrimaryMetric(name="net_value", value=0, unit="USD", status=MetricStatus.confirmed)
+    assert ok_zero.value == 0
+    ok_pend = PrimaryMetric(name="cpa", value=None, unit="USD", status=MetricStatus.pending)
+    assert ok_pend.value is None
+
+    # 2. Required test/stress math in @agent.output_validator: case_642 rejects if run_cohort_and_test_math_tool omitted
+    from agent.tools import AgentDeps, run_allocator_tool
+    from pydantic_ai import RunContext
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.usage import RunUsage
+
+    b642 = build_case_bundle("case_642")
+    res_642 = run_allocator_tool(RunContext(deps=AgentDeps(case_id="case_642", bundle=b642), model=TestModel(), usage=RunUsage()))
+    draft_642 = {
+        "case_id": "case_642",
+        "allocations_json": res_642["allocations"],
+        "unallocated_budget_usd": res_642["unallocated_budget_usd"],
+        "decision_metrics_json": res_642["decision_metrics_defaults"],
+        "comparisons_json": [],
+        "creative_recommendations_json": [],
+        "evidence_refs_json": [{"source_id": "case_642", "detail": "Request brief."}],
+        "rationale": "Stress test worst-case 2% misroute rate.",
+    }
+    step_642 = {"i": 0}
+    retries_642: list[str] = []
+
+    def fn_642(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step_642["i"] += 1
+        if step_642["i"] == 1:
+            return ModelResponse(parts=[ToolCallPart("run_allocator_tool", {})])
+        if step_642["i"] == 2:
+            return ModelResponse(parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(draft_642)})])
+        if step_642["i"] == 3:
+            # Should be rejected because run_cohort_and_test_math_tool was not called
+            return _output_text(draft_642)
+        if step_642["i"] == 4:
+            retries_642.append(str(messages[-1]))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "run_cohort_and_test_math_tool",
+                        {"operation": "stress_test", "numerator": 0, "denominator": 100, "delta_numerator": 2, "operator": "<=", "limit_pct": 2.0},
+                    )
+                ]
+            )
+        return _output_text(draft_642)
+
+    plan_642, _ = solve_case("case_642", model=FunctionModel(fn_642), traces_dir=tmp_path / "traces", run_name="stress_req")
+    assert plan_642.case_id == "case_642"
+    assert any("run_cohort_and_test_math_tool" in m for m in retries_642)
+
+    # 3. Blocking Opt-Verifier warning in @agent.output_validator: case_43 omits min_confirmed_outcomes -> ModelRetry -> resolved -> PASS
+    b43 = build_case_bundle("case_43")
+    res_43_bad = run_allocator_tool(RunContext(deps=AgentDeps(case_id="case_43", bundle=b43), model=TestModel(), usage=RunUsage()))
+    draft_43_bad = {
+        "case_id": "case_43",
+        "allocations_json": res_43_bad["allocations"],
+        "unallocated_budget_usd": res_43_bad["unallocated_budget_usd"],
+        "decision_metrics_json": res_43_bad["decision_metrics_defaults"],
+        "comparisons_json": [],
+        "creative_recommendations_json": [],
+        "evidence_refs_json": [{"source_id": "case_43", "detail": "Request brief."}],
+        "rationale": "Draft before constraint.",
+    }
+    res_43_good = run_allocator_tool(
+        RunContext(deps=AgentDeps(case_id="case_43", bundle=b43), model=TestModel(), usage=RunUsage()),
+        constraints_json='{"min_confirmed_outcomes": 9}',
+    )
+    draft_43_good = {
+        "case_id": "case_43",
+        "allocations_json": res_43_good["allocations"],
+        "unallocated_budget_usd": res_43_good["unallocated_budget_usd"],
+        "decision_metrics_json": res_43_good["decision_metrics_defaults"],
+        "comparisons_json": [],
+        "creative_recommendations_json": [],
+        "evidence_refs_json": [{"source_id": "case_43", "detail": "Request brief."}],
+        "rationale": "Applied min_confirmed_outcomes=9 floor.",
+    }
+    step_43 = {"i": 0}
+    retries_43: list[str] = []
+
+    def fn_43(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step_43["i"] += 1
+        if step_43["i"] == 1:
+            return ModelResponse(parts=[ToolCallPart("run_allocator_tool", {})])
+        if step_43["i"] == 2:
+            return ModelResponse(parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(draft_43_bad)})])
+        if step_43["i"] == 3:
+            # Emitting with unresolved Opt-Verifier warning triggers ModelRetry
+            return _output_text(draft_43_bad)
+        if step_43["i"] == 4:
+            retries_43.append(str(messages[-1]))
+            return ModelResponse(parts=[ToolCallPart("run_allocator_tool", {"constraints_json": '{"min_confirmed_outcomes": 9}'})])
+        if step_43["i"] == 5:
+            return ModelResponse(parts=[ToolCallPart("simulate_allocation_and_test", {"draft_plan_json": json.dumps(draft_43_good)})])
+        return _output_text(draft_43_good)
+
+    plan_43, _ = solve_case("case_43", model=FunctionModel(fn_43), traces_dir=tmp_path / "traces", run_name="opt_block")
+    assert plan_43.case_id == "case_43"
+    assert any("Opt-Verifier detected omitted constraint clauses" in m for m in retries_43)

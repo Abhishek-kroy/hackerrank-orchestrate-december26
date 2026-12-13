@@ -47,4 +47,19 @@ cp .env.example .env
 ## Nondeterminism & Cost Notes
 
 - Although `temperature=0.0` is used for structured extraction and deterministic tools handle all numeric allocations/math, LLM responses across runs and `FallbackModel` failovers introduce minor wording/citation-order nondeterminism.
-- Per-model call counts, input/output tokens, and estimated USD costs from the final run are recorded in `evaluation/usage_report.md`.
+- Per-phase model call counts, input/output tokens, and equivalent USD costs from the final run are recorded in `evaluation/usage_report.md` (`2,332` persisted Phase 3+4 calls, `21,599,651` tokens, `$1.918984` eq. cost; plus `221/221` Phase 2 creative entries across `114` deduplicated VLM signatures).
+
+## Verified Results & Calibration Highlights
+
+- **Offline Test Suite (`pytest -v -m "not live_api"`):** `41 passed, 1 deselected` covering deterministic cutoff/snapshot dedup, constrained greedy/`milp` optimization, creative cache schemas, agent tool invariants, chaos fault injection, and strict ZIP/CSV packaging.
+- **37-Sample Calibration (`sample_cal_v2` vs. `sample_cal` baseline, `evaluation/model_comparison.md`):**
+  - **Tier 1 Pass:** **37 / 37 (100.0%)** (up from 35/37)
+  - **Exact Allocation Match & Unallocated Match vs. GT:** **37 / 37 (100.0%, `$0.00` Mean L1 Delta)**
+  - **Tier 2 Judge Pass:** **35 / 37 (94.6%)** (up `+43.2 pp` from `19 / 37` = `51.4%`, eliminating all `creative_ungrounded`, `ab_confounding_miss`, `abstention_or_test_error`, `fabricated_citation`, `eligibility_violation`, and `math_drift` failures)
+  - **Cost Efficiency:** `google:gemini-3.1-flash-lite` cut equivalent agent token cost by **-63.6%** (`$0.227572` vs. `$0.625267` on `gemini-3.5-flash-lite`) while reducing output tokens by `-75.4%`.
+- **500-Case Pre-Flight Shift Audit (`evaluation/shift_audit_500.md`):**
+  - 0 `build_case_bundle` / `build_case_prompt` exceptions across all 500 cases (max prompt length `20,999` chars).
+  - Identified and handled unseen shifts vs. sample: `16` `net_value` cases missing CSV `outcome_value_usd` (prose per-ad contributions), `64` `min_confirmed_outcomes` cases, `23` unseen secondary metrics, `3` unseen platforms (`Google Ads`, `LinkedIn`, `YouTube`), and `139` unseen `ad_limits.reason` strings.
+- **500-Case Scored Run (`evaluation/evaluation.md`):**
+  - **Tier 1 Deterministic Pass:** **500 / 500 (100.0%)** (`math_drift=0`, `budget_mismatch=0`, `ab_confounding_miss=0`, `fabricated_citation=0`, `future_limit_used=0`, `peer_allocated=0`)
+  - **Tier 2 Judge Pass:** **490 / 500 (98.0%)** — improved from `471 / 500 (94.2%)` via blocking Opt-Verifier checks, required cohort/test math, and strict `PrimaryMetric` null invariants in a surgical 29-case re-run.

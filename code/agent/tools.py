@@ -335,7 +335,7 @@ def _detect_omitted_constraint_clauses(
         re.I,
     ) and not (constraints and constraints.discrete_blocks):
         warnings.append(
-            "question or active ad_limits.reason specifies an indivisible block, but `discrete_blocks` was omitted from `constraints_json`."
+            "question or active ad_limits.reason specifies an indivisible block, but `discrete_blocks` was omitted from `constraints_json` (pass it to `run_allocator_tool` and re-run `simulate_allocation_and_test`)."
         )
 
     if re.search(
@@ -344,7 +344,7 @@ def _detect_omitted_constraint_clauses(
         re.I,
     ) and not (constraints and constraints.shared_caps):
         warnings.append(
-            "question or active ad_limits.reason specifies a shared multi-ad cap, but `shared_caps` was omitted from `constraints_json`."
+            "question or active ad_limits.reason specifies a shared multi-ad cap, but `shared_caps` was omitted from `constraints_json` (pass it to `run_allocator_tool` and re-run `simulate_allocation_and_test`)."
         )
 
     if re.search(
@@ -353,7 +353,7 @@ def _detect_omitted_constraint_clauses(
         re.I,
     ) and (constraints is None or constraints.min_confirmed_outcomes is None):
         warnings.append(
-            "question or active ad_limits.reason specifies a minimum confirmed-outcome floor, but `min_confirmed_outcomes` was omitted from `constraints_json`."
+            "question or active ad_limits.reason specifies a minimum confirmed-outcome floor, but `min_confirmed_outcomes` was omitted from `constraints_json` (pass it to `run_allocator_tool` and re-run `simulate_allocation_and_test`)."
         )
 
     return warnings
